@@ -258,6 +258,18 @@ const quotedOrigin = (() => {
   if (!m || !m.key || !m.message) return undefined;
   const jid = String(m.key.remoteJid || '');
   if (!jid || jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) return undefined;
+  // Commande envoyée par le compte lui-même : discussion « message à soi-même »
+  // (le bot se parle), ou message tapé depuis le téléphone jumelé. La citer
+  // est invalide : la librairie désigne alors l'auteur comme le compte
+  // lui-même, et WhatsApp affiche « En attente de ce message » à la place de
+  // la réponse. On répond sans en-tête dans ce cas précis.
+  if (m.key.fromMe) return undefined;
+  // On ne cite QUE l'identité et le contenu du message :
+  //   { key, message }
+  // L'objet `m` complet contient des dizaines de champs ajoutés par `smsg`
+  // (mtype, body, quoted, fakeObj…). WhatsApp n'en veut pas : un message cité
+  // avec des champs parasites se retrouve affiché « En attente de ce
+  // message ». Un objet minimal est exactement ce qu'attend la librairie.
   // Contenus impossibles à citer tels quels : WhatsApp afficherait
   // « Ce message a été supprimé » au lieu du nom de l'auteur. On repère le
   // type comme le fait Baileys (première clé qui est `conversation` ou qui
@@ -267,7 +279,15 @@ const quotedOrigin = (() => {
   if (/^(protocolMessage|reactionMessage|pollUpdateMessage|viewOnceMessage|viewOnceMessageV2|viewOnceMessageV2Extension|editedMessage|ptvMessage)$/.test(type)) return undefined;
   // Un contenu vide n'a rien à citer.
   if (!m.message[type]) return undefined;
-  return m;
+  return {
+    key: {
+      remoteJid: m.key.remoteJid,
+      fromMe: Boolean(m.key.fromMe),
+      id: m.key.id,
+      ...(m.key.participant ? { participant: m.key.participant } : {}),
+    },
+    message: m.message,
+  };
 })();
 
 const rawSendMessage = rich.sendMessage.bind(rich);
@@ -276,8 +296,13 @@ const sendMessage = (jid, content = {}, options = {}) => {
   // Citation choisie par l'appelant (le faux statut du premier menu) : elle
   // reste prioritaire, on ne complète le contexte que dans les autres cas.
   const citationImposee = Boolean(options && options.quoted);
+  // Messages « de service » : ils n'ont pas de bulle à citer. `edit` en fait
+  // partie : une édition est un `protocolMessage` qui pointe vers le message
+  // modifié ; lui ajouter un contexte de citation le casse, et WhatsApp
+  // affiche alors « En attente de ce message ».
   const controle = content && typeof content === 'object'
-    && (content.react || content.delete || content.readMessages || content.presence);
+    && (content.react || content.delete || content.readMessages || content.presence
+        || content.edit || content.disappearingMessagesInChat);
   if (controle || !quotedOrigin) {
     delete opts.quoted;
   } else if (!opts.quoted) {
@@ -310,7 +335,13 @@ const sendMessage = (jid, content = {}, options = {}) => {
           stanzaId: quotedOrigin.key.id,
           participant: m.sender || sender,
           quotedMessage: quotedOrigin.message,
-          remoteJid: quotedOrigin.key.remoteJid,
+          // `remoteJid` ne sert QUE pour un message cité venu d'une AUTRE
+          // conversation (c'est la règle de la librairie). Le mettre dans une
+          // discussion privée, où le message cité est déjà là, fait afficher
+          // « En attente de ce message ».
+          ...(String(jid) === String(quotedOrigin.key.remoteJid)
+            ? {}
+            : { remoteJid: quotedOrigin.key.remoteJid }),
         },
       },
     };
@@ -1792,18 +1823,92 @@ case 'toimg': {
 }
 break;
 
+// `.vv` : révèle une photo/vidéo « vue unique » dans la conversation.
+// `.vv2` : la révèle en privé chez le propriétaire du bot, et ne laisse
+//          qu'un ☑️ dans la conversation.
+//
+// L'ancienne version passait `{ key: m.key, message: inner }` : la clé du
+// message de COMMANDE, et un contenu encore emballé (`{ message: {...} }`).
+// La librairie ne trouvait donc ni la clé média ni le type, d'où
+// « Cannot derive from empty media key ». On passe maintenant la clé du
+// message CITÉ et son contenu brut, que la librairie déballe elle-même.
+function unwrapViewOnce(node) {
+    let current = node;
+    for (let i = 0; i < 4 && current; i++) {
+        const next = current.viewOnceMessage?.message
+            || current.viewOnceMessageV2?.message
+            || current.viewOnceMessageV2Extension?.message
+            || current.ephemeralMessage?.message
+            || current.documentWithCaptionMessage?.message;
+        if (!next) break;
+        current = next;
+    }
+    return current;
+}
+
 case 'vv':
 case 'vv2': {
-    const msg = quotedMsg();
-    if (!msg) return reply('❌ Reply to a view-once message with .vv');
+    const raw = quotedMsg();
+    if (!raw) return reply(`❌ Reply to a view-once message with ${prefix}${command}`);
+
+    // Clé du message cité : c'est elle qui porte l'identifiant de la stanza.
+    const quotedKey = m.quoted?.fakeObj?.key || {
+        remoteJid: m.chat,
+        fromMe: false,
+        id: m.quoted?.id,
+        ...(m.quoted?.sender ? { participant: m.quoted.sender } : {}),
+    };
+    const media = unwrapViewOnce(raw);
+    const kind = ['imageMessage', 'videoMessage', 'audioMessage']
+        .find((key) => media?.[key]);
+
+    const enPrive = command === 'vv2';
+    const marquer = async (emoji) => {
+        await sendMessage(m.chat, { react: { text: emoji, key: m.key } }).catch(() => {});
+    };
+
+    if (!kind) {
+        // Rien à révéler : en privé on ne met qu'une croix, pas de texte.
+        if (enPrive) return void (await marquer('❌'));
+        return reply('❌ Not a view-once image or video.');
+    }
+
     try {
         const { downloadMediaMessage } = require('./lib/baileys').loadBaileysSync();
-        const inner = msg.viewOnceMessage?.message || msg.viewOnceMessageV2?.message || msg;
-        const buffer = await downloadMediaMessage({ key: m.key, message: inner }, 'buffer', {});
-        if (inner.imageMessage) await waSend({ image: buffer, caption: '👁 View once' });
-        else if (inner.videoMessage) await waSend({ video: buffer, caption: '👁 View once' });
-        else reply('❌ Not a view-once image or video.');
-    } catch (e) { reply(`❌ ${command}: ${e.message}`); }
+        const buffer = await downloadMediaMessage(
+            { key: quotedKey, message: raw },
+            'buffer',
+            {},
+            // Sans ce contexte, un média expiré échoue au lieu d'être redemandé.
+            { logger: { info() {}, warn() {}, error() {}, debug() {}, trace() {} }, reuploadRequest: rich.updateMediaMessage },
+        );
+        const contenu = {
+            [kind === 'imageMessage' ? 'image' : kind === 'videoMessage' ? 'video' : 'audio']: buffer,
+            caption: '👁 View once',
+        };
+
+        if (!enPrive) {
+            await waSend(contenu);
+            return;
+        }
+
+        // `.vv2` : le média part chez le propriétaire du bot (son propre
+        // numéro jumelé, sinon le premier propriétaire déclaré). La
+        // conversation d'origine ne reçoit qu'un ☑️.
+        const proprietaire = isCreator || isOwner
+            ? m.sender
+            : `${String(owner[0] || '').replace(/[^0-9]/g, '')}@s.whatsapp.net`;
+        const destinataire = proprietaire && proprietaire !== '@s.whatsapp.net' ? proprietaire : botNumber;
+        await rich.sendMessage(destinataire, contenu, {}).catch(async () => {
+            // Repli : « message à soi-même » du bot.
+            await waSend(contenu);
+        });
+        await marquer('☑️');
+    } catch (e) {
+        console.log(`vv: ${e?.message || e}`);
+        if (enPrive) return void (await marquer('❌'));
+        reply(`❌ ${command}: ${e.message}`);
+    }
 }
 break;
 
@@ -2584,44 +2689,87 @@ break;
 
 // connexion depuis WhatsAp 
 
-case "connect": 
-case "bot": 
-case "pair": {
-await sendMessage(m.chat, {react: {text: '🦠', key: m.key}})  
-  if (!q) return reply(`*Unsupported format.*
-Format: .bot 242xxxxxxx`);
+// `.pair` / `.bot` / `.connect` : jumeler un AUTRE numéro depuis WhatsApp.
+//
+// Avant, trois choses cassaient :
+//   1. le numéro partait au jumelage sous forme de JID
+//      (« 242…@s.whatsapp.net ») au lieu de chiffres ;
+//   2. le code était lu au bout de 4 s fixes. Si WhatsApp répondait plus tard,
+//      le fichier n'existait pas encore : aucune réponse, ou une erreur ;
+//   3. le code partait deux fois (carte + texte), dont une version impossible
+//      à copier d'un appui.
+// Maintenant : numéro nettoyé, attente réelle du code (30 s), et UN seul
+// message dont le code se copie avec le bouton « 📋 COPY CODE ».
+case 'connect':
+case 'bot':
+case 'pair': {
+  await sendMessage(m.chat, { react: { text: '🦠', key: m.key } }).catch(() => {});
 
-  const target = text.split("|")[0];
-  const sjid = m.mentionedJid[0] ? m.mentionedJid[0] : m.quoted ? m.quoted.sender : target.replace(/[^0-9]/g,'') + "@s.whatsapp.net";
+  const saisie = String(text || '').split('|')[0];
+  const brut = m.mentionedJid?.[0] || m.quoted?.sender || saisie;
+  const numero = String(brut || '').replace(/[^0-9]/g, '');
 
-    var contactInfo = await rich.onWhatsApp(sjid);
-  if (contactInfo.length === 0) {
-    return reply("This number is not registered on WhatsApp.");
+  if (!numero || numero.length < 8) {
+    return reply(`*Format non reconnu.*\nExemple : ${prefix}${command} 242xxxxxxx`);
+  }
+  // `botNumber` est un JID complet (« 243…:9@s.whatsapp.net ») : on ne garde
+  // que la partie numéro, sinon la comparaison ne matchait jamais.
+  const numeroDuBot = String(botNumber).split('@')[0].split(':')[0].replace(/[^0-9]/g, '');
+  if (numero === numeroDuBot) {
+    return reply('❌ Ce numéro est déjà celui du bot.');
   }
 
-  const startpairing = require('./pair.js'); // déjà en cache après le 1er appel
-  await startpairing(sjid);
-  await sleep(4000);
-
-  const cu = fs.readFileSync(require('./lib/paths').PAIRING_FILE, 'utf-8');
-  const cuObj = JSON.parse(cu);
-
-  // Le code part avec un bouton : un appui le copie, plus besoin de le
-  // recopier à la main dans l'écran de jumelage.
-  await sendCopyable(`${cuObj.code}`, cuObj.code, { label: '📋 COPY CODE' });
-
-  // Send the instructions next
-  const instructions = `
-*[🖇️ Code de connexion généré]*
-
-\`Enter this code to connect\`
-
-🔥 Code : ${cuObj.code}
-
-  Dentsu Crash - V17.84`;
-
-  await sendMessage(from, { text: instructions }, {});
+  // Le numéro doit exister chez WhatsApp (sinon le code ne partira jamais).
+  try {
+    const contactInfo = await rich.onWhatsApp(`${numero}@s.whatsapp.net`);
+    if (!contactInfo?.length) return reply('❌ Ce numéro n’est pas inscrit sur WhatsApp.');
+  } catch (e) {
+    console.log(`pair: vérification du numéro impossible (${e?.message || e})`);
   }
+
+  // `startpairing` veut des chiffres : il s'en sert pour nommer le dossier de
+  // session et pour enregistrer le bot dans la liste persistée.
+  const startpairing = require('./pair.js');
+  try {
+    await startpairing(numero);
+  } catch (e) {
+    return reply(`❌ pair : ${e.message}`);
+  }
+
+  // Le code est écrit par pair.js dès que WhatsApp répond. On attend qu'il
+  // arrive au lieu de lire un fichier qui n'existe pas encore.
+  const { PAIRING_FILE } = require('./lib/paths');
+  let code = null;
+  for (let i = 0; i < 30 && !code; i++) {
+    await sleep(1000);
+    try {
+      const contenu = JSON.parse(fs.readFileSync(PAIRING_FILE, 'utf8') || '{}');
+      const pourCeNumero = String(contenu.number || '').replace(/[^0-9]/g, '') === numero;
+      if (pourCeNumero && contenu.code) code = String(contenu.code);
+    } catch (_) { /* fichier pas encore écrit */ }
+  }
+
+  if (!code) {
+    return reply(
+      `⏳ WhatsApp n'a pas encore renvoyé de code.\n` +
+      `Relance ${prefix}${command} ${numero} dans un instant, ou passe par dentsu-mini-bot.pages.dev`
+    );
+  }
+
+  // Une seule carte : le code en clair ET derrière le bouton de copie.
+  const notice = [
+    '🔑 *Code de connexion*',
+    '',
+    `📱 Numéro : +${numero}`,
+    `🔐 Code : *${code}*`,
+    '',
+    'WhatsApp → *Appareils connectés* → *Lier un appareil*',
+    '→ *Lier avec un numéro de téléphone*',
+    '',
+    'Appuie sur le bouton ci-dessous pour copier le code.',
+  ].join('\n');
+  await sendCopyable(notice, code, { label: '📋 COPY CODE' });
+}
 break;
 
 case 'photoai': {
