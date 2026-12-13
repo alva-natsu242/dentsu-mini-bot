@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon index.js",
-    "test": "for f in index.js server.js pair.js case.js autoload.js Settings.js lib/baileys.js lib/paths.js lib/payload-guard.js lib/menu.js lib/menuButtons.js lib/ytdlp.js lib/i18n.js; do node --check $f || exit 1; done",
+    "test": "for f in index.js server.js pair.js case.js autoload.js Settings.js lib/baileys.js lib/viewonce.js lib/paths.js lib/payload-guard.js lib/menu.js lib/menuButtons.js lib/ytdlp.js lib/i18n.js; do node --check $f || exit 1; done",
     "bot": "node index.js",
     "pages:build": "node scripts/build-pages.mjs",
     "pages:deploy": "npm run pages:build && npx wrangler pages deploy pages --project-name dentsu-mini-bot"
@@ -31,6 +31,7 @@
     "@mdsockets/baileys": "^4.2.9",
     "@vitalets/google-translate-api": "^9.2.0",
     "@vreden/youtube_scraper": "^1.2.0",
+    "@whiskeysockets/baileys": "7.0.0-rc14",
     "api-dylux": "^1.4.4",
     "awesome-phonenumber": "^2.64.0",
     "axios": "^1.7.7",

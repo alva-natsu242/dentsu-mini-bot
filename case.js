@@ -1826,65 +1826,31 @@ break;
 // `.vv2` : la révèle en privé chez le propriétaire du bot, et ne laisse
 //          qu'un ☑️ dans la conversation.
 //
-// L'ancienne version passait `{ key: m.key, message: inner }` : la clé du
-// message de COMMANDE, et un contenu encore emballé (`{ message: {...} }`).
-// La librairie ne trouvait donc ni la clé média ni le type, d'où
-// « Cannot derive from empty media key ». On passe maintenant la clé du
-// message CITÉ et son contenu brut, que la librairie déballe elle-même.
-function unwrapViewOnce(node) {
-    let current = node;
-    for (let i = 0; i < 4 && current; i++) {
-        const next = current.viewOnceMessage?.message
-            || current.viewOnceMessageV2?.message
-            || current.viewOnceMessageV2Extension?.message
-            || current.ephemeralMessage?.message
-            || current.documentWithCaptionMessage?.message;
-        if (!next) break;
-        current = next;
-    }
-    return current;
-}
-
+// Le téléchargement passe par `lib/viewonce.js`, qui relit le message
+// d'origine dans le store (seul à porter la clé média complète) et essaie
+// ensuite `@whiskeysockets/baileys` en secours. C'est ce qui corrige
+// « Cannot derive from empty media key ».
 case 'vv':
 case 'vv2': {
     const raw = quotedMsg();
     if (!raw) return reply(`❌ Reply to a view-once message with ${prefix}${command}`);
-
-    // Clé du message cité : c'est elle qui porte l'identifiant de la stanza.
-    const quotedKey = m.quoted?.fakeObj?.key || {
-        remoteJid: m.chat,
-        fromMe: false,
-        id: m.quoted?.id,
-        ...(m.quoted?.sender ? { participant: m.quoted.sender } : {}),
-    };
-    const media = unwrapViewOnce(raw);
-    const kind = ['imageMessage', 'videoMessage', 'audioMessage']
-        .find((key) => media?.[key]);
 
     const enPrive = command === 'vv2';
     const marquer = async (emoji) => {
         await sendMessage(m.chat, { react: { text: emoji, key: m.key } }).catch(() => {});
     };
 
-    if (!kind) {
-        // Rien à révéler : en privé on ne met qu'une croix, pas de texte.
+    // Aucun média reconnu : en privé on ne met qu'une croix, pas de texte.
+    const { mediaOf } = require('./lib/viewonce');
+    if (!mediaOf(raw) && !mediaOf(m?.quoted?.message) && !mediaOf(m?.msg?.contextInfo?.quotedMessage)) {
         if (enPrive) return void (await marquer('❌'));
-        return reply('❌ Not a view-once image or video.');
+        return reply('❌ Not a view-once image, video or audio.');
     }
 
     try {
-        const { downloadMediaMessage } = require('./lib/baileys').loadBaileysSync();
-        const buffer = await downloadMediaMessage(
-            { key: quotedKey, message: raw },
-            'buffer',
-            {},
-            // Sans ce contexte, un média expiré échoue au lieu d'être redemandé.
-            { logger: { info() {}, warn() {}, error() {}, debug() {}, trace() {} }, reuploadRequest: rich.updateMediaMessage },
-        );
-        const contenu = {
-            [kind === 'imageMessage' ? 'image' : kind === 'videoMessage' ? 'video' : 'audio']: buffer,
-            caption: '👁 View once',
-        };
+        const { reveal } = require('./lib/viewonce');
+        const { buffer, envoi } = await reveal({ rich, m, store, quoted: raw });
+        const contenu = { [envoi]: buffer, caption: '👁 View once' };
 
         if (!enPrive) {
             await waSend(contenu);
@@ -1899,7 +1865,7 @@ case 'vv2': {
             : `${String(owner[0] || '').replace(/[^0-9]/g, '')}@s.whatsapp.net`;
         const destinataire = proprietaire && proprietaire !== '@s.whatsapp.net' ? proprietaire : botNumber;
         await rich.sendMessage(destinataire, contenu, {}).catch(async () => {
-            // Repli : « message à soi-même » du bot.
+            // Repli : le média part dans la conversation courante.
             await waSend(contenu);
         });
         await marquer('☑️');
