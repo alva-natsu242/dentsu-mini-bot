@@ -258,12 +258,6 @@ const quotedOrigin = (() => {
   if (!m || !m.key || !m.message) return undefined;
   const jid = String(m.key.remoteJid || '');
   if (!jid || jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) return undefined;
-  // Commande envoyée par le compte lui-même : discussion « message à soi-même »
-  // (le bot se parle), ou message tapé depuis le téléphone jumelé. La citer
-  // est invalide : la librairie désigne alors l'auteur comme le compte
-  // lui-même, et WhatsApp affiche « En attente de ce message » à la place de
-  // la réponse. On répond sans en-tête dans ce cas précis.
-  if (m.key.fromMe) return undefined;
   // On ne cite QUE l'identité et le contenu du message :
   //   { key, message }
   // L'objet `m` complet contient des dizaines de champs ajoutés par `smsg`
@@ -303,9 +297,14 @@ const sendMessage = (jid, content = {}, options = {}) => {
   const controle = content && typeof content === 'object'
     && (content.react || content.delete || content.readMessages || content.presence
         || content.edit || content.disappearingMessagesInChat);
-  if (controle || !quotedOrigin) {
+  // Messages de service : aucune citation, même si l'appelant en a fourni une.
+  // Sinon on garde celle de l'appelant (faux statut du premier menu), et à
+  // défaut on cite la commande reçue. Avant, `!quotedOrigin` faisait aussi
+  // `delete opts.quoted` : dans une discussion où la commande n'était pas
+  // citable, même le premier menu perdait son bandeau.
+  if (controle) {
     delete opts.quoted;
-  } else if (!opts.quoted) {
+  } else if (!opts.quoted && quotedOrigin) {
     opts.quoted = quotedOrigin;
   }
 
