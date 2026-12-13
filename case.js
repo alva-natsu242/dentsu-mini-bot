@@ -1310,12 +1310,52 @@ case 'welcome': {
 }
 break;
 
+// `.groupstatus` / `.statutsgc` : publie un VRAI statut de groupe.
+//
+// Avant, `.statusgc` envoyait un message « 📢 GROUP STATUS » dans la
+// conversation : rien n'apparaissait dans l'anneau de statut du groupe.
+// Ici c'est un `groupStatusMessage` (groupStatusMessageV2 côté WhatsApp), que
+// le fork sait envoyer : le statut s'affiche bien dans le groupe.
+//
+//   .groupstatus <texte>              → statut texte
+//   (répondre à une photo/vidéo)      → statut média, avec le texte en légende
+//
+// Réservé aux admins : publier un statut de groupe est une action de gestion.
+case 'groupstatus':
+case 'groupstatu':
+case 'statutsgc':
 case 'statusgc': {
     if (!needAdmin()) return;
-    if (!text) return reply(`❌ ${prefix}statusgc your status text`);
     try {
-        await waSend({ text: `📢 *GROUP STATUS*\n\n${text}` });
-    } catch (e) { reply(`❌ statusgc: ${e.message}`); }
+        // Média cité : on accepte aussi les messages « vue unique ».
+        const quotedMedia = quotedMsg();
+        const inner = quotedMedia?.viewOnceMessage?.message
+            || quotedMedia?.viewOnceMessageV2?.message
+            || quotedMedia;
+        const isImage = Boolean(inner?.imageMessage);
+        const isVideo = Boolean(inner?.videoMessage);
+
+        if (!text && !isImage && !isVideo) {
+            return reply(
+                `❌ Usage:\n${prefix}${command} your status text\n` +
+                `or reply to a photo / video to post it as a status`
+            );
+        }
+
+        const caption = String(text || '').trim();
+        let payload;
+        if (isImage || isVideo) {
+            const { downloadMediaMessage } = require('./lib/baileys').loadBaileysSync();
+            const source = m.quoted?.fakeObj || { key: m.key, message: inner };
+            const buffer = await downloadMediaMessage(source, 'buffer', {});
+            payload = isImage ? { image: buffer, caption } : { video: buffer, caption };
+        } else {
+            payload = { text: caption };
+        }
+
+        await waSend({ groupStatusMessage: payload });
+        reply(`✅ Group status posted${caption ? '' : ' (media)'}.`);
+    } catch (e) { reply(`❌ ${command}: ${e.message}`); }
 }
 break;
 
@@ -2207,6 +2247,80 @@ case 'wiki': {
         }
         reply(`📚 *${data.title}*\n\n${data.extract.slice(0, 900)}${data.content_urls?.desktop?.page ? `\n\n🔗 ${data.content_urls.desktop.page}` : ''}`);
     } catch (e) { reply(`❌ wiki: ${e.message}`); }
+}
+break;
+
+// `.movie` : fiche d'un film (affiche, résumé, lien) sans aucune clé d'API.
+//
+// Wikipédia sert de source : on cherche d'abord « <titre> film » pour éviter
+// les homonymes (le livre, le jeu, la chanson…), puis on lit le résumé de la
+// page trouvée, qui contient l'affiche et l'introduction. Si la recherche ne
+// donne rien (titre approximatif), on retente le titre brut.
+case 'movie':
+case 'film': {
+    if (!text) return reply(`❌ Example: ${prefix}movie Interstellar`);
+    const movieHeaders = {
+        // En-tête demandé par l'API : il pointe sur le site public du bot.
+        'User-Agent': 'DentsuMiniBot/1.0 (https://dentsu-mini-bot.pages.dev)',
+        'Api-User-Agent': 'DentsuMiniBot/1.0 (https://dentsu-mini-bot.pages.dev)',
+    };
+    const summaryOf = (key) => miniJson(
+        `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(key)}`,
+        { headers: movieHeaders, timeout: 20000 },
+    );
+    try {
+        let page = null;
+        for (const query of [`${text} film`, String(text)]) {
+            try {
+                const found = await miniJson(
+                    `https://en.wikipedia.org/w/rest.php/v1/search/page?q=${encodeURIComponent(query)}&limit=1`,
+                    { headers: movieHeaders, timeout: 20000 },
+                );
+                const key = found?.pages?.[0]?.key;
+                if (!key) continue;
+                const candidate = await summaryOf(key);
+                // Une page d'homonymes ne décrit aucun film.
+                if (candidate?.type === 'disambiguation' || !candidate?.extract) continue;
+                page = candidate;
+                break;
+            } catch (e) {
+                console.log(`movie: recherche KO (${e?.message || e})`);
+            }
+        }
+        if (!page) throw new Error('no film found');
+
+        // « Interstellar (film) » : le suffixe entre parenthèses sert à
+        // distinguer les homonymes sur Wikipédia, il n'apporte rien ici.
+        const titre = String(page.title).replace(/\s*\((?:[^)]*film|film)\)$/i, '').trim() || page.title;
+
+        // Résumé coupé à la dernière phrase complète sous 900 caractères,
+        // plutôt qu'en plein milieu d'un mot.
+        const extrait = String(page.extract);
+        let resume = extrait.slice(0, 900);
+        if (extrait.length > 900) {
+            const fin = Math.max(resume.lastIndexOf('. '), resume.lastIndexOf('! '), resume.lastIndexOf('? '));
+            if (fin > 400) resume = resume.slice(0, fin + 1);
+        }
+
+        const lines = [`🎬 *${titre}*`];
+        if (page.description) lines.push(`_${page.description}_`);
+        lines.push('', resume);
+        if (page.content_urls?.desktop?.page) lines.push('', `🔗 ${page.content_urls.desktop.page}`);
+        const caption = lines.join('\n');
+
+        const poster = page.thumbnail?.source || page.originalimage?.source;
+        if (poster) {
+            // Affiche envoyée en photo ; si WhatsApp refuse l'URL, texte seul.
+            try {
+                await waSend({ image: { url: poster }, caption });
+            } catch (e) {
+                console.log(`movie: affiche refusée (${e?.message || e})`);
+                await reply(caption);
+            }
+        } else {
+            await reply(caption);
+        }
+    } catch (e) { reply(`❌ movie: ${e.message}`); }
 }
 break;
 
