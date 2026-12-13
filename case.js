@@ -173,12 +173,44 @@ const quoted = m.quoted ? m.quoted : m
 const from = m.chat
 const { spawn: spawn, exec } = require('child_process')
 const sender = m.isGroup ? (m.key.participant ? m.key.participant : m.participant) : m.key.remoteJid
-const groupMetadata = m.isGroup ? await rich.groupMetadata(from).catch(e => {}) : ''
-const participants = m.isGroup ? await groupMetadata.participants : ''
-const groupAdmins = m.isGroup ? await getGroupAdmins(participants) : ''
-const isBotAdmins = m.isGroup ? groupAdmins.includes(botNumber) : false
-const isAdmins = m.isGroup ? groupAdmins.includes(m.sender) : false
-const groupName = m.isGroup ? groupMetadata.subject : "";
+// ── Métadonnées de groupe : une requête, pas une par message ────────────
+//
+// `rich.groupMetadata()` interroge WhatsApp à chaque appel (aucun cache dans
+// la librairie, et chaque envoi dans un groupe refait la même requête pour
+// chiffrer le message). Sur un serveur distant, cela coûtait plusieurs
+// centaines de millisecondes PAR message. On garde donc la fiche 60 s.
+const GROUP_META_TTL = 60000
+const groupMetaCache = new Map()
+async function groupMetaFor(jid, { fresh = false } = {}) {
+  if (!jid) return null
+  const hit = groupMetaCache.get(jid)
+  if (!fresh && hit && Date.now() - hit.at < GROUP_META_TTL) return hit.data
+  const data = await rich.groupMetadata(jid)
+  groupMetaCache.set(jid, { at: Date.now(), data })
+  return data
+}
+// Dès que le bot modifie le groupe (kick, promote, fermeture…), la fiche en
+// cache devient fausse : liste d'admins périmée = décisions fausses pendant
+// une minute. On la jette donc à chaque écriture, une seule fois, ici.
+for (const methode of ['groupParticipantsUpdate', 'groupSettingUpdate', 'groupUpdateSubject',
+                       'groupUpdateDescription', 'groupRevokeInvite', 'groupLeave']) {
+  const original = rich[methode]
+  if (typeof original !== 'function') continue
+  rich[methode] = function (...params) {
+    groupMetaCache.delete(params[0])
+    return original.apply(this, params)
+  }
+}
+
+// Une fiche de groupe n'est utile qu'aux commandes (et à l'anti-lien) : un
+// simple message bavard ne doit pas déclencher de requête réseau.
+const wantsGroupMeta = m.isGroup && (isCmd || getSetting(m.chat, 'antilink', false))
+const groupMetadata = wantsGroupMeta ? await groupMetaFor(from).catch(() => null) : null
+const participants = groupMetadata ? groupMetadata.participants : []
+const groupAdmins = groupMetadata ? await getGroupAdmins(participants) : []
+const isBotAdmins = m.isGroup && groupAdmins.includes(botNumber)
+const isAdmins = m.isGroup && groupAdmins.includes(m.sender)
+const groupName = groupMetadata ? groupMetadata.subject : "";
 const pushname = m.pushName || "No Name"
 const time = moment(Date.now()).tz('Asia/Jakarta').locale('id').format('HH:mm:ss z')
 const mime = (quoted.msg || quoted).mimetype || ''
@@ -241,6 +273,9 @@ const quotedOrigin = (() => {
 const rawSendMessage = rich.sendMessage.bind(rich);
 const sendMessage = (jid, content = {}, options = {}) => {
   const opts = { ...(options || {}) };
+  // Citation choisie par l'appelant (le faux statut du premier menu) : elle
+  // reste prioritaire, on ne complète le contexte que dans les autres cas.
+  const citationImposee = Boolean(options && options.quoted);
   const controle = content && typeof content === 'object'
     && (content.react || content.delete || content.readMessages || content.presence);
   if (controle || !quotedOrigin) {
@@ -248,7 +283,46 @@ const sendMessage = (jid, content = {}, options = {}) => {
   } else if (!opts.quoted) {
     opts.quoted = quotedOrigin;
   }
-  return rawSendMessage(jid, content, opts);
+
+  // Dans un groupe, Baileys redemande la fiche du groupe à CHAQUE envoi pour
+  // chiffrer le message. En lui donnant notre cache, il l'utilise telle
+  // quelle : un aller-retour réseau en moins par réponse.
+  if (!opts.cachedGroupMetadata && String(jid || '').endsWith('@g.us')) {
+    opts.cachedGroupMetadata = (target) => groupMetaFor(target).catch(() => undefined);
+  }
+
+  // Aperçu de lien : WhatsApp télécharge la page puis envoie une vignette
+  // avant de publier le texte (jusqu'à 3 s d'attente). Sur les menus, qui
+  // contiennent plusieurs liens, on s'en passe : le message part tout de suite.
+  let corps = content;
+
+  // Les cartes (boutons + photo) n'affichaient pas l'en-tête de l'auteur
+  // alors que le premier menu, lui, l'affiche — la différence est que son
+  // message cité est un statut, donc `contextInfo.remoteJid` est renseigné.
+  // On fournit donc nous-mêmes le contexte complet ; WhatsApp le reprend tel
+  // quel (Baileys ne remplace que stanzaId/participant/quotedMessage).
+  if (corps && corps.interactiveMessage && quotedOrigin && !citationImposee) {
+    corps = {
+      ...corps,
+      interactiveMessage: {
+        ...corps.interactiveMessage,
+        contextInfo: {
+          stanzaId: quotedOrigin.key.id,
+          participant: m.sender || sender,
+          quotedMessage: quotedOrigin.message,
+          remoteJid: quotedOrigin.key.remoteJid,
+        },
+      },
+    };
+  }
+
+  if (corps && typeof corps === 'object' && typeof corps.text === 'string'
+      && typeof corps.linkPreview === 'undefined') {
+    const liens = (corps.text.match(/https?:\/\//g) || []).length;
+    if (liens >= 2 || corps.text.length > 200) corps = { ...corps, linkPreview: null };
+  }
+
+  return rawSendMessage(jid, corps, opts);
 };
 
 // Réponse « à copier » : le texte part avec un bouton cta_copy en bas. Un
@@ -721,7 +795,9 @@ if (getSetting(m.chat, "autoTyping", false)) {
 }
 
 if (m.message) {
-    console.log(chalk.hex('#3498db')(`message " ${m.message} "  from ${pushname} id ${m.isGroup ? `group ${groupMetadata.subject}` : 'private chat'}`));
+    // Journal court : afficher `m.message` en entier sérialisait un objet de
+    // plusieurs kilo-octets à chaque message, pour rien.
+    console.log(chalk.hex('#3498db')(`message "${m.body || m.mtype || ''}" from ${pushname} id ${m.isGroup ? `group ${groupName || '?'}` : 'private chat'}`));
 }
 
 //===============================================

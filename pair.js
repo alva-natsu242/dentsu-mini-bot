@@ -190,6 +190,15 @@ const MAX_RETRIES_RESEAU = 10;
 // (MAX_CONNECTIONS), 80 par défaut.
 const MAX_CONCURRENT_CONNECTIONS = Math.max(1, Number(process.env.MAX_CONNECTIONS || 80));
 const CONNECTION_DELAY = 100;
+// Version de Baileys : `fetchLatestBaileysVersion()` interroge le réseau à
+// chaque jumelage/reconnexion. La valeur ne change pas d'une minute à l'autre,
+// on la garde donc pour la durée du processus : démarrage et reconnexions plus
+// rapides, un appel réseau en moins.
+let versionBaileys = null;
+async function baileysVersion() {
+    if (!versionBaileys) versionBaileys = await fetchLatestBaileysVersion();
+    return versionBaileys;
+}
 // Liste des numéros confiés au serveur : la page owner la lit pour afficher
 // l'état même d'un bot arrêté (plus de socket, mais on garde la trace).
 const serverBots = new Set();
@@ -408,7 +417,7 @@ async function startpairing(nexusDevNumber) {
     tracker.disconnected = false;
     tracker.lastActivity = Date.now();
 
-    const { version, isLatest } = await fetchLatestBaileysVersion();
+    const { version, isLatest } = await baileysVersion();
     
     // Ensure session directory exists
     const sessionPath = paths.authDirFor(nexusDevNumber);
