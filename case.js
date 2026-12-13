@@ -204,13 +204,52 @@ const fakeSystem = {
     }
 };
 
-const reply = async (text) => rich.sendMessage(m.chat, {
+const reply = async (text) => sendMessage(m.chat, {
             text,
             contextInfo: { mentionedJid: [sender] }
         }, {});
 
 // Helpers partagés par les commandes du menu (aucun fichier annexe).
-const waSend = (content, options = {}) => rich.sendMessage(from, content, { ...options });
+const waSend = (content, options = {}) => sendMessage(from, content, { ...options });
+
+// ── En-tête cité : le nom de l'auteur au-dessus de chaque réponse ──────
+//
+// WhatsApp affiche le nom, le numéro et le texte de la commande au-dessus
+// d'un message quand ce message en cite un autre. On cite donc le message
+// reçu sur TOUS les envois. Seul le premier `.menu` garde son faux bandeau
+// « WhatsApp • Statut » : il passe `quoted: fakeSystem` explicitement, et
+// ce choix est prioritaire sur le défaut ci-dessous.
+//
+// Rien n'est cité pour les réactions, suppressions et accusés de lecture :
+// ce ne sont pas des messages. Les statuts et newsletters sont exclus aussi.
+const quotedOrigin = (() => {
+  if (!m || !m.key || !m.message) return undefined;
+  const jid = String(m.key.remoteJid || '');
+  if (!jid || jid === 'status@broadcast' || jid.endsWith('@broadcast') || jid.endsWith('@newsletter')) return undefined;
+  // Contenus impossibles à citer tels quels : WhatsApp afficherait
+  // « Ce message a été supprimé » au lieu du nom de l'auteur. On repère le
+  // type comme le fait Baileys (première clé qui est `conversation` ou qui
+  // finit par `Message`, en ignorant senderKeyDistributionMessage) : le
+  // premier champ de l'objet n'est pas toujours le contenu réel.
+  const type = Object.keys(m.message).find((k) => (k === 'conversation' || k.includes('Message')) && k !== 'senderKeyDistributionMessage') || '';
+  if (/^(protocolMessage|reactionMessage|pollUpdateMessage|viewOnceMessage|viewOnceMessageV2|viewOnceMessageV2Extension|editedMessage|ptvMessage)$/.test(type)) return undefined;
+  // Un contenu vide n'a rien à citer.
+  if (!m.message[type]) return undefined;
+  return m;
+})();
+
+const rawSendMessage = rich.sendMessage.bind(rich);
+const sendMessage = (jid, content = {}, options = {}) => {
+  const opts = { ...(options || {}) };
+  const controle = content && typeof content === 'object'
+    && (content.react || content.delete || content.readMessages || content.presence);
+  if (controle || !quotedOrigin) {
+    delete opts.quoted;
+  } else if (!opts.quoted) {
+    opts.quoted = quotedOrigin;
+  }
+  return rawSendMessage(jid, content, opts);
+};
 
 // Réponse « à copier » : le texte part avec un bouton cta_copy en bas. Un
 // appui met la valeur dans le presse-papiers, sans avoir à la sélectionner.
@@ -225,7 +264,7 @@ async function sendCopyable(body, value, { label, footer } = {}) {
         return reply(copy && !text.includes(copy) ? `${text}\n\n${copy}` : text);
     }
     try {
-        await rich.sendMessage(m.chat, {
+        await sendMessage(m.chat, {
             interactiveMessage: {
                 title: text,
                 footer: byline,
@@ -263,7 +302,7 @@ async function sendMenuParts({ rich, from, quoted, text, buttons, image, fallbac
         const part = parts[i];
         if (i === 0) {
             try {
-                await rich.sendMessage(from, {
+                await sendMessage(from, {
                     interactiveMessage: { title: part, footer, image, buttons },
                 }, { quoted });
             } catch (e) {
@@ -271,7 +310,7 @@ async function sendMenuParts({ rich, from, quoted, text, buttons, image, fallbac
                 // version compacte avant de retomber sur la légende texte.
                 if (retryButtons) {
                     try {
-                        await rich.sendMessage(from, {
+                        await sendMessage(from, {
                             interactiveMessage: { title: part, footer, image, buttons: retryButtons },
                         }, { quoted });
                         continue;
@@ -280,10 +319,10 @@ async function sendMenuParts({ rich, from, quoted, text, buttons, image, fallbac
                     }
                 }
                 console.log('menu: interactif refusé, repli image + légende -', e?.message || e);
-                await rich.sendMessage(from, { image, caption: fallback(part) }, { quoted });
+                await sendMessage(from, { image, caption: fallback(part) }, { quoted });
             }
         } else {
-            await rich.sendMessage(from, { text: part }, { quoted });
+            await sendMessage(from, { text: part }, { quoted });
         }
     }
 }
@@ -629,7 +668,7 @@ async function VsxSilentMessage(rich, target, options = {}) {
   
 //============
 async function sendImage(imageUrl, caption) {
-  rich.sendMessage(m.chat, {
+  sendMessage(m.chat, {
     image: { url: imageUrl },
     caption,
     contextInfo: {
@@ -668,9 +707,9 @@ if (getSetting(m.chat, "antilink", false) && m.isGroup) {
     let linkRegex = /(https?:\/\/[^\s]+)/gi;
     if (linkRegex.test(m.text)) {
         if (isAdmins || isCreator) return;
-        await rich.sendMessage(m.chat, { text: `🚫 *I don t Need your!* \n@${m.sender.split("@")[0]} fuc?k Link here.`, mentions: [m.sender] }, {});
+        await sendMessage(m.chat, { text: `🚫 *I don t Need your!* \n@${m.sender.split("@")[0]} fuc?k Link here.`, mentions: [m.sender] }, {});
         try {
-            await rich.sendMessage(m.chat, { delete: { remoteJid: m.chat, fromMe: false, id: m.key.id, participant: m.key.participant } });
+            await sendMessage(m.chat, { delete: { remoteJid: m.chat, fromMe: false, id: m.key.id, participant: m.key.participant } });
         } catch (e) {
             console.log("Failed to delete or kick:", e);
         }
@@ -726,7 +765,7 @@ async function doneress () {
   }]
 
   try {
-    await rich.sendMessage(m.chat, {
+    await sendMessage(m.chat, {
       interactiveMessage: {
         title: ressdone,
         footer: '',
@@ -737,10 +776,10 @@ async function doneress () {
   } catch (e) {
     console.log('doneress: message interactif refusé, repli image + légende -', e?.message || e)
     try {
-      await rich.sendMessage(m.chat, { image: richpic, caption: ressdone }, {})
+      await sendMessage(m.chat, { image: richpic, caption: ressdone }, {})
     } catch (e2) {
       console.log('doneress: photo refusée, repli texte -', e2?.message || e2)
-      await rich.sendMessage(m.chat, { text: ressdone }, {})
+      await sendMessage(m.chat, { text: ressdone }, {})
     }
   }
 }
@@ -784,17 +823,17 @@ switch(command) {
 case 'menu': {
     const menuLib = require('./lib/menu');
     const { buildIntroButtons, buildIntroFallback } = require('./lib/menuButtons');
-    await rich.sendMessage(m.chat, { react: { text: menuLib.reactForCommand('menu'), key: m.key } }).catch(() => {});
+    await sendMessage(m.chat, { react: { text: menuLib.reactForCommand('menu'), key: m.key } }).catch(() => {});
     const intro = menuLib.buildIntro({ pushName: m.pushName });
     const image = menuLib.loadMenuPhoto();
     const { buttons } = buildIntroButtons({ introBody: intro, headerImage: image }).interactiveMessage.nativeFlowMessage;
     try {
-        await rich.sendMessage(from, {
+        await sendMessage(from, {
             interactiveMessage: { title: intro, footer: require('./lib/menuButtons').FOOTER, image, buttons },
         }, { quoted: fakeSystem });
     } catch (e) {
         console.log('menu: liste refusée, repli image + légende -', e?.message || e);
-        await rich.sendMessage(from, { image, caption: buildIntroFallback(intro) }, { quoted: fakeSystem });
+        await sendMessage(from, { image, caption: buildIntroFallback(intro) }, { quoted: fakeSystem });
     }
 }
 break;
@@ -819,7 +858,7 @@ case 'thanks': {
     const { buildMenuButtons, buildMenuFallback } = require('./lib/menuButtons');
 
     // Le bot réagit avec l'emoji de la catégorie du menu (👤 owner, 👥 groupe…).
-    await rich.sendMessage(m.chat, { react: { text: menuLib.reactForCommand(command), key: m.key } }).catch(() => {});
+    await sendMessage(m.chat, { react: { text: menuLib.reactForCommand(command), key: m.key } }).catch(() => {});
 
     let menuText = '';
     let mode = 'section';
@@ -878,7 +917,7 @@ case 'thanks': {
         // boutons) tient dans le corps du message : on la garde.
         if (menuText.length <= 1000) {
             try {
-                await rich.sendMessage(from, {
+                await sendMessage(from, {
                     interactiveMessage: { title: menuText, footer: FOOTER, image, buttons },
                 }, {});
                 break;
@@ -889,7 +928,7 @@ case 'thanks': {
         // Au-delà, WhatsApp refuse le corps d'une carte : le menu part quand
         // même en UN SEUL message, en texte (limite 65 536 caractères), avec
         // le pied de page, le site et le retour au menu à la fin.
-        await rich.sendMessage(from, {
+        await sendMessage(from, {
             text: [menuText, '', FOOTER, `🌐 ${menuLib.WEBSITE_URL}`, `⤵️ BACK : ${prefix}menu`].join('\n'),
         }, {});
         break;
@@ -919,7 +958,7 @@ case 'thanks_card': {
     const id = command === 'thanks_card' ? '.thanks' : `.${command}`;
     const text = menuLib.buildCredit(id, { pushName: m.pushName });
     if (!text) { reply('❌ Unknown credit.'); break; }
-    await rich.sendMessage(m.chat, { react: { text: '💐', key: m.key } }).catch(() => {});
+    await sendMessage(m.chat, { react: { text: '💐', key: m.key } }).catch(() => {});
     const image = menuLib.loadMenuPhoto();
     const { buttons } = buildMenuButtons({ menuBody: text, headerImage: image, mode: 'thanks' }).interactiveMessage.nativeFlowMessage;
     await sendMenuParts({ rich, from, text, buttons, image, footer: require('./lib/menuButtons').FOOTER, fallback: buildMenuFallback });
@@ -947,7 +986,7 @@ case 'ping': {
     const started = Date.now();
     const sent = await reply('🏓 Pinging...');
     try {
-        await rich.sendMessage(from, { text: `⫷ *Pong!* ${Date.now() - started} ms ⫸`, edit: sent.key }, {});
+        await sendMessage(from, { text: `⫷ *Pong!* ${Date.now() - started} ms ⫸`, edit: sent.key }, {});
     } catch (e) { console.log('ping:', e.message); }
 }
 break;
@@ -1245,7 +1284,7 @@ case 'ytmp3': {
             if (!link) throw new Error('API gave no download link');
         }
         const buffer = await drexFetchMedia(link);
-        await rich.sendMessage(from, {
+        await sendMessage(from, {
             audio: buffer,
             mimetype: 'audio/mp4',
             fileName: `${String(title || 'audio').replace(/[^\w.-]+/g, '_').slice(0, 60)}.mp3`,
@@ -1259,7 +1298,7 @@ case 'ytmp3': {
         console.log(`${command}: API Trashcore KO (${e?.message || e}), repli yt-dlp`);
         try {
             const { buffer, ext, title: foundTitle } = await grabMedia(text, 'audio');
-            await rich.sendMessage(from, {
+            await sendMessage(from, {
                 audio: buffer,
                 mimetype: AUDIO_MIME[ext] || 'audio/mp4',
                 fileName: `${String(foundTitle || text || 'audio').replace(/[^\w.-]+/g, '_').slice(0, 60)}.${ext || 'm4a'}`,
@@ -1292,7 +1331,7 @@ case 'ytmp4': {
         const media = drexPick(data, ['download_url', 'url', 'data.download_url', 'data.url', 'result.download_url', 'result.url']);
         if (!media) throw new Error('API gave no download link');
         const buffer = await drexFetchMedia(media, 96);
-        await rich.sendMessage(from, {
+        await sendMessage(from, {
             video: buffer,
             caption: `🎬 *${title || 'Video'}*`,
             contextInfo: { mentionedJid: [sender] },
@@ -1301,7 +1340,7 @@ case 'ytmp4': {
         console.log(`ytmp4: API Trashcore KO (${e?.message || e}), repli yt-dlp`);
         try {
             const { buffer, title: foundTitle } = await grabMedia(text, 'video');
-            await rich.sendMessage(from, {
+            await sendMessage(from, {
                 video: buffer,
                 caption: `🎬 *${foundTitle || text || 'Video'}*`,
                 contextInfo: { mentionedJid: [sender] },
@@ -1439,7 +1478,7 @@ case 'spotify': {
         const artist = drexPick(data, ['artist', 'data.artist', 'result.artist']);
         const buffer = await drexFetchMedia(media);
         const spotifyName = [title || 'spotify', artist ? `- ${artist}` : ''].filter(Boolean).join(' ').trim();
-        await rich.sendMessage(from, {
+        await sendMessage(from, {
             audio: buffer,
             mimetype: 'audio/mp4',
             fileName: `${spotifyName.replace(/[^\w.-]+/g, '_').slice(0, 60)}.mp3`,
@@ -1458,7 +1497,7 @@ case 'spotify': {
             }
             const query = track || String(text);
             const { buffer, ext, title: foundTitle } = await miniYtDlp(`ytsearch1:${query}`, 'audio');
-            await rich.sendMessage(from, {
+            await sendMessage(from, {
                 audio: buffer,
                 mimetype: AUDIO_MIME[ext] || 'audio/mp4',
                 fileName: `${String(foundTitle || query).replace(/[^\w.-]+/g, '_').slice(0, 60)}.${ext || 'm4a'}`,
@@ -2171,7 +2210,7 @@ case 'remind': {
     if (minutes > 1440) return reply('❌ Maximum: 1440 minutes (24 h).');
     reply(`⏰ Reminder in *${minutes} min*: ${what}`);
     setTimeout(() => {
-        rich.sendMessage(from, { text: `⏰ *Reminder:* ${what}` }, {}).catch(() => {});
+        sendMessage(from, { text: `⏰ *Reminder:* ${what}` }, {}).catch(() => {});
     }, minutes * 60000);
 }
 break;
@@ -2226,7 +2265,7 @@ case 'compliment': {
     ];
     const jid = targetJid();
     if (!jid) { reply(`💌 *Compliment*\n\n${miniPick(lines)}`); break; }
-    await rich.sendMessage(m.chat, {
+    await sendMessage(m.chat, {
         text: `💌 *Compliment*\n\n@${jid.split('@')[0]}\n${miniPick(lines)}`,
         mentions: [jid],
     }, {});
@@ -2244,7 +2283,7 @@ case 'praise': {
     ];
     const jid = targetJid();
     if (!jid) { reply(`🌟 *Praise*\n\n${miniPick(lines)}`); break; }
-    await rich.sendMessage(m.chat, {
+    await sendMessage(m.chat, {
         text: `🌟 *Praise*\n\n@${jid.split('@')[0]}\n${miniPick(lines)}`,
         mentions: [jid],
     }, {});
@@ -2262,7 +2301,7 @@ case 'flirt': {
     ];
     const jid = targetJid();
     if (!jid) { reply(`😏 *Flirt*\n\n${miniPick(lines)}`); break; }
-    await rich.sendMessage(m.chat, {
+    await sendMessage(m.chat, {
         text: `😏 *Flirt*\n\n@${jid.split('@')[0]}\n${miniPick(lines)}`,
         mentions: [jid],
     }, {});
@@ -2309,7 +2348,7 @@ case 'hug': {
     const giver = String(sender || '').split('@')[0];
     const line = miniPick(lines);
     if (!jid) { reply(`🤗 *Hug*\n\nThe bot ${line}`); break; }
-    await rich.sendMessage(m.chat, {
+    await sendMessage(m.chat, {
         text: `🤗 *Hug*\n\n@${giver} ${miniPick(lines)}\n\n@${jid.split('@')[0]}`,
         mentions: [sender, jid].filter(Boolean),
     }, {});
@@ -2358,7 +2397,7 @@ break;
 case "connect": 
 case "bot": 
 case "pair": {
-await rich.sendMessage(m.chat, {react: {text: '🦠', key: m.key}})  
+await sendMessage(m.chat, {react: {text: '🦠', key: m.key}})  
   if (!q) return reply(`*Unsupported format.*
 Format: .bot 242xxxxxxx`);
 
@@ -2391,7 +2430,7 @@ Format: .bot 242xxxxxxx`);
 
   Dentsu Crash - V17.84`;
 
-  await rich.sendMessage(from, { text: instructions }, {});
+  await sendMessage(from, { text: instructions }, {});
   }
 break;
 
@@ -2399,7 +2438,7 @@ case 'photoai': {
     if (!text) return reply(`Example: ${prefix + command} sunset over the ocean`);
     try {
         const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(text)}?width=512&height=512&nologo=true`;
-        await rich.sendMessage(m.chat, { image: { url }, caption: `🎨 *Photo AI*\nPrompt: ${text}` }, {});
+        await sendMessage(m.chat, { image: { url }, caption: `🎨 *Photo AI*\nPrompt: ${text}` }, {});
     } catch (e) { reply(`Photo AI Error: ${e.message}`); }
 }
 break;
@@ -2480,7 +2519,7 @@ case "hidetag": {
   const groupMetadata = await rich.groupMetadata(m.chat);
   const participants = groupMetadata.participants;
   
-  rich.sendMessage(m.chat, {
+  sendMessage(m.chat, {
     text: q || '',
     mentions: participants.map(a => a.id)
   }, {});
@@ -2515,15 +2554,15 @@ await sendCopyable(teks, channelId, { label: '📋 𝗖𝗢𝗣𝗬 𝗜𝗗𝗖
     // ▫️ /sandsummer - Write in sand summer beach
 case "logo": {
     if (args.length < 1) {
-        return rich.sendMessage(from, { text: "❌ Please provide text!\nExample: .logo Natsu Tech " }, {});
+        return sendMessage(from, { text: "❌ Please provide text!\nExample: .logo Natsu Tech " }, {});
     }
     let text = args.join(" ");
     try {
         let url = `https://apis.prexzyvilla.site/sandsummer?text=${encodeURIComponent(text)}`;
-        await rich.sendMessage(from, { image: { url }, caption: `🏝️ Sand logo Text Generated for: ${text}` }, {});
+        await sendMessage(from, { image: { url }, caption: `🏝️ Sand logo Text Generated for: ${text}` }, {});
     } catch (e) {
         console.error(e);
-        await rich.sendMessage(from, { text: "⚠️ Error generating Sand logo Text." }, {});
+        await sendMessage(from, { text: "⚠️ Error generating Sand logo Text." }, {});
     }
 }
 break;
@@ -2532,7 +2571,7 @@ break;
     // 🔹 Owner case
 case 'owner': {
    let vcard = `BEGIN:VCARD\nVERSION:3.0\nFN:My Owner\nTEL;type=CELL;type=VOICE;waid=+242053323191:+242053323191\nEND:VCARD`
-   await rich.sendMessage(m.chat, { contacts: { displayName: "Owner", contacts: [{ vcard }] }}, {})
+   await sendMessage(m.chat, { contacts: { displayName: "Owner", contacts: [{ vcard }] }}, {})
 }
 break;
 
