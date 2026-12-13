@@ -182,7 +182,10 @@ function cleanInviteCode(code) {
 
 // Global tracking for all rentbots
 const rentbotTracker = new Map();
-const MAX_RETRIES_440 = 3;
+// Tentatives avant de mettre un bot en pause (la session N'EST PAS effacée).
+const MAX_RETRIES_405 = 5;   // 405 : connexion refusée, souvent passager
+const MAX_RETRIES_440 = 8;   // 440 : même session ouverte ailleurs
+const MAX_RETRIES_RESEAU = 10;
 // Plafond de jumelages simultanés. Réglable par variable d'environnement
 // (MAX_CONNECTIONS), 80 par défaut.
 const MAX_CONCURRENT_CONNECTIONS = Math.max(1, Number(process.env.MAX_CONNECTIONS || 80));
@@ -242,29 +245,41 @@ function deleteFolderRecursive(folderPath) {
     }
 }
 
-// Session validation function
+// Session lisible ou non — SANS JAMAIS RIEN SUPPRIMER.
+//
+// Avant, un creds.json absent ou illisible déclenchait la suppression du
+// dossier entier. Or Baileys réécrit ce fichier en continu : une coupure
+// réseau pendant l'écriture suffit à le rendre illisible une fraction de
+// seconde. Le code concluait « session morte », effaçait les clés, et le
+// compte ne pouvait plus se reconnecter sans un nouveau jumelage.
+//
+// Ici on relit plusieurs fois avant de répondre. Quoi qu'il arrive, les
+// fichiers restent sur le disque : seule une décision de WhatsApp (401, ou
+// 500 répété) peut condamner une session, et c'est forceCleanupSession qui
+// s'en charge (archivage, pas suppression).
 async function validateSession(nexusDevNumber) {
     const sessionPath = paths.authDirFor(nexusDevNumber);
     const credsPath = path.join(sessionPath, 'creds.json');
-    
-    if (!fs.existsSync(credsPath)) {
-        console.log(chalk.yellow(`⚠️ No creds.json for ${nexusDevNumber}`));
-        return false;
-    }
-    
-    try {
-        const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
-        if (!creds.me || !creds.me.id) {
-            console.log(chalk.yellow(`⚠️ Invalid session for ${nexusDevNumber}, cleaning up...`));
-            deleteFolderRecursive(sessionPath);
-            return false;
+    const ESSAIS = 5;
+
+    for (let attempt = 1; attempt <= ESSAIS; attempt++) {
+        try {
+            const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+            if (creds && creds.me && creds.me.id) return true;
+            console.log(chalk.yellow(`⚠️ creds.json sans identité (${attempt}/${ESSAIS}) pour ${nexusDevNumber}`));
+        } catch (e) {
+            const absente = !fs.existsSync(credsPath);
+            console.log(chalk.yellow(
+                absente
+                    ? `⚠️ creds.json absent (${attempt}/${ESSAIS}) pour ${nexusDevNumber}`
+                    : `⚠️ creds.json illisible (${attempt}/${ESSAIS}) pour ${nexusDevNumber} : ${e.message}`
+            ));
         }
-        return true;
-    } catch (e) {
-        console.log(chalk.red(`❌ Corrupt session for ${nexusDevNumber}: ${e.message}`));
-        deleteFolderRecursive(sessionPath);
-        return false;
+        if (attempt < ESSAIS) await sleep(300 * attempt);
     }
+
+    console.log(chalk.red(`❌ Session illisible pour ${nexusDevNumber} — CONSERVÉE (aucune suppression)`));
+    return false;
 }
 
 // Force cleanup function
@@ -342,13 +357,11 @@ function cleanupExpiredSessions() {
         // session reste valable.
         if (tracked.has(folder)) return;
 
-        const tracker = rentbotTracker.get(folder);
-        if (tracker && tracker.disconnected) {
-            console.log(chalk.yellow(`🗑️ Cleaning up disconnected session: ${folder}`));
-            deleteFolderRecursive(folderPath);
-            rentbotTracker.delete(folder);
-            return;
-        }
+        // Session encore suivie, même « en pause » : on n'y touche pas.
+        // Avant, un simple `disconnected` supprimait le dossier au bout d'une
+        // heure, donc le redémarrage suivant n'avait plus de clés et exigeait
+        // un re-jumelage. Une pause doit rester réversible.
+        if (rentbotTracker.has(folder)) return;
 
         try {
             const stats = fs.statSync(folderPath);
@@ -792,68 +805,88 @@ async function startpairing(nexusDevNumber) {
             logBotError(nexusDevNumber, `connection close: ${reason} ${note}`.trim());
             botsStore.markDisconnect(nexusDevNumber, reason, note);
 
-            if (reason === 405) {
-                console.log(chalk.red.bold(`❌ Error 405 for ${nexusDevNumber}: Session logged out or invalid`));
-                console.log(chalk.yellow(`🗑️ Force cleaning session for ${nexusDevNumber}...`));
-                
-                forceCleanupSession(nexusDevNumber, 405);
-                
-                tracker.disconnected = true;
-                tracker.connection = null;
-                botsStore.markStatus(nexusDevNumber, "logged-out");
-                
-                console.log(chalk.red(`🚫 ${nexusDevNumber} will NOT reconnect. User must re-pair.`));
-                return;
-            } else if (reason === 440) {
-                if (tracker.retryCount < MAX_RETRIES_440) {
-                    console.warn(chalk.yellow(`⚠️ Error 440 for ${nexusDevNumber}. Retry ${tracker.retryCount}/${MAX_RETRIES_440}...`));
-                    await sleep(3000);
+            // ── Décision après une coupure ──────────────────────────────
+            // Principe : une coupure réseau, un 405 ou un 440 ne détruisent
+            // JAMAIS la session. On retente avec un délai qui grandit, puis on
+            // met le bot en pause en gardant les clés : le prochain démarrage
+            // (ou .restart) repart avec la même session, sans re-jumelage.
+            // Seul WhatsApp peut condamner une session : 401 (appareil retiré
+            // depuis le téléphone) et 500 (clés refusées) après plusieurs
+            // essais. Là seulement, forceCleanupSession archive les clés.
+            // Compteurs SÉPARÉS par cause : dix coupures réseau ne doivent pas
+            // consommer les tentatives prévues pour un 500, et inversement.
+            tracker.closeRetries = (tracker.closeRetries || 0) + 1;
+
+            const retenter = async (label, max, baseDelay, cle) => {
+                tracker[cle] = (tracker[cle] || 0) + 1;
+                const essai = tracker[cle];
+                if (essai <= max) {
+                    const delay = Math.min(baseDelay * essai, 60000);
+                    console.log(chalk.yellow(`🔄 ${label} ${nexusDevNumber} — tentative ${essai}/${max} dans ${delay} ms (session conservée)`));
+                    await sleep(delay);
                     queuePairing(nexusDevNumber);
-                } else {
-                    console.error(chalk.red.bold(`❌ Failed after ${MAX_RETRIES_440} attempts for ${nexusDevNumber}`));
-                    forceCleanupSession(nexusDevNumber, 440);
-                    tracker.disconnected = true;
-                    botsStore.markStatus(nexusDevNumber, "logged-out");
+                    return true;
                 }
-            } else if (reason === DisconnectReason.badSession) {
-                console.log(chalk.red(`❌ Invalid Session for ${nexusDevNumber}`));
-                forceCleanupSession(nexusDevNumber, "badSession");
+                console.log(chalk.red(`⏸️ ${label} ${nexusDevNumber} : pause après ${max} tentatives — session conservée`));
                 tracker.disconnected = true;
-                botsStore.markStatus(nexusDevNumber, "logged-out");
-            } else if (reason === DisconnectReason.loggedOut) {
-                console.log(chalk.bgRed(`❌ ${nexusDevNumber} logged out`));
+                // « active » : au prochain redémarrage, le bot est relancé avec
+                // les mêmes clés au lieu d'être considéré comme déconnecté.
+                botsStore.markStatus(nexusDevNumber, "active");
+                return false;
+            };
+
+            if (reason === DisconnectReason.loggedOut || reason === 401) {
+                // Le seul cas qui exige vraiment un nouveau jumelage :
+                // l'appareil a été retiré depuis le téléphone.
+                console.log(chalk.bgRed(`❌ ${nexusDevNumber} logged out — re-jumelage requis`));
                 forceCleanupSession(nexusDevNumber, "loggedOut");
                 tracker.disconnected = true;
                 botsStore.markStatus(nexusDevNumber, "logged-out");
-            } else if (reason === DisconnectReason.connectionClosed || 
-                       reason === DisconnectReason.connectionLost || 
-                       reason === DisconnectReason.timedOut) {
-                const isValid = await validateSession(nexusDevNumber);
-                if (isValid) {
-                    console.log(chalk.yellow(`🔄 Reconnecting ${nexusDevNumber}...`));
-                    await sleep(3000);
-                    queuePairing(nexusDevNumber);
+                return;
+            }
+
+            if (reason === 405) {
+                await retenter("405 (connexion refusée)", MAX_RETRIES_405, 4000, "retries405");
+                return;
+            }
+
+            if (reason === 440) {
+                await retenter("440 (session reprise ailleurs)", MAX_RETRIES_440, 8000, "retries440");
+                return;
+            }
+
+            if (reason === DisconnectReason.badSession) {
+                // Clés refusées côté WhatsApp. Une écriture interrompue produit
+                // la même erreur : on retente deux fois avant d'archiver.
+                if ((tracker.retries500 || 0) < 2) {
+                    await retenter("500 (session douteuse)", 2, 6000, "retries500");
                 } else {
-                    console.log(chalk.red(`❌ Invalid session for ${nexusDevNumber}`));
+                    console.log(chalk.red(`❌ Session refusée par WhatsApp pour ${nexusDevNumber} — archivage`));
+                    forceCleanupSession(nexusDevNumber, "badSession");
                     tracker.disconnected = true;
+                    botsStore.markStatus(nexusDevNumber, "logged-out");
                 }
-            } else if (reason === DisconnectReason.restartRequired) {
+                return;
+            }
+
+            if (reason === DisconnectReason.connectionClosed ||
+                reason === DisconnectReason.connectionLost ||
+                reason === DisconnectReason.timedOut) {
+                // Coupure réseau : on ne lit même pas les clés pour décider,
+                // on retente. Une lecture ratée n'est pas une session morte.
+                await retenter("coupure réseau", MAX_RETRIES_RESEAU, 3000, "retriesReseau");
+                return;
+            }
+
+            if (reason === DisconnectReason.restartRequired) {
                 console.log(chalk.blue(`🔄 Restart required for ${nexusDevNumber}`));
                 await sleep(2000);
                 queuePairing(nexusDevNumber);
-            } else {
-                console.log(chalk.magenta(`❓ Unknown DisconnectReason ${reason} for ${nexusDevNumber}`));
-                // Plus permissif : on retente plusieurs fois avant d'abandonner
-                if (tracker.retryCount < 10) {
-                    const delay = Math.min(5000 * tracker.retryCount, 30000);
-                    console.log(chalk.yellow(`🔄 Reconnect in ${delay}ms (try ${tracker.retryCount}/10)`));
-                    await sleep(delay);
-                    queuePairing(nexusDevNumber);
-                } else {
-                    console.log(chalk.red(`❌ Max retries for ${nexusDevNumber}`));
-                    tracker.disconnected = true;
-                }
+                return;
             }
+
+            console.log(chalk.magenta(`❓ Unknown DisconnectReason ${reason} for ${nexusDevNumber}`));
+            await retenter(`coupure ${reason}`, 10, 5000, "retriesInconnu");
         } else if (connection === "open") {
             console.log(chalk.bold.green(`
 ╔═══════════════════════════════════════════════════════════════╗
@@ -862,6 +895,12 @@ async function startpairing(nexusDevNumber) {
 ╚═══════════════════════════════════════════════════════════════╝
 `));
             tracker.retryCount = 0;
+            tracker.closeRetries = 0;
+            tracker.retries405 = 0;
+            tracker.retries440 = 0;
+            tracker.retriesReseau = 0;
+            tracker.retries500 = 0;
+            tracker.retriesInconnu = 0;
             tracker.disconnected = false;
             tracker.lastActivity = Date.now();
 
@@ -991,6 +1030,14 @@ async function startpairing(nexusDevNumber) {
             return;
         }
 
+        // Bot mis en pause après une coupure : le minuteur s'arrête aussi.
+        // Sinon il relançait une socket toutes les 45 s en parallèle des
+        // nouvelles tentatives, ce qui produisait des 440 en boucle.
+        if (tracker.disconnected) {
+            clearInterval(healthCheckInterval);
+            return;
+        }
+
         try {
             const state = nexus.ws?.readyState;
             // 0 = CONNECTING, 1 = OPEN, 2 = CLOSING, 3 = CLOSED
@@ -1013,12 +1060,13 @@ async function startpairing(nexusDevNumber) {
             try { nexus.end?.(new Error('ws-dead')); } catch (_) {}
             try { nexus.ws?.close?.(); } catch (_) {}
             tracker.connection = null;
-            if (await validateSession(nexusDevNumber)) {
-                queuePairing(nexusDevNumber);
-            } else {
-                tracker.disconnected = true;
-                clearInterval(healthCheckInterval);
+            // On relance quoi qu'il arrive : validateSession ne supprime plus
+            // rien, donc une lecture ratée n'est plus une raison d'arrêter.
+            const lisible = await validateSession(nexusDevNumber);
+            if (!lisible) {
+                console.log(chalk.yellow(`⚠️ Session illisible pour ${nexusDevNumber}, on retente quand même`));
             }
+            queuePairing(nexusDevNumber);
         } catch (_) { /* noop */ }
     }, 45000);
 

@@ -46,11 +46,10 @@ function decode(raw) {
  * des identifiants plus récents que ceux de la variable.
  */
 function restore(sessionPath) {
-  // La purge au démarrage (lib/paths.js) est prioritaire : si elle est
-  // active, on ne restaure PAS la variable SESSION. C'est volontaire — à
-  // chaque redéploiement Render le bot doit repartir d'une session neuve,
-  // donc redemander un code, pour ne jamais tourner sur une vieille version.
-  const purge = String(process.env.PURGE_SESSION_ON_BOOT || '1').trim() !== '0';
+  // Si une purge a été explicitement demandée (PURGE_SESSION_ON_BOOT=1), on
+  // ne restaure pas la variable SESSION. Par défaut on restaure : sans ça,
+  // un conteneur neuf repartait sans clés et exigeait un re-jumelage.
+  const purge = String(process.env.PURGE_SESSION_ON_BOOT || '0').trim() === '1';
   if (purge) return false;
 
   const raw = envPayload();

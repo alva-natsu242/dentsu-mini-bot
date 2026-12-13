@@ -160,7 +160,28 @@ async function startBot(number) {
     // Un creds.json d'un ancien déploiement empêche la génération d'un code :
     // le bot croit déjà être enregistré. On repart d'une session propre.
     const sessionDir = paths.authDirFor(number);
-    if (fs.existsSync(sessionDir) && !isLinked(number)) {
+
+    // Un creds.json PRÉSENT mais illisible ne doit pas être archivé : Baileys
+    // le réécrit en continu, et une écriture interrompue produit exactement
+    // ça. On le laisse au démarrage du bot, qui le relit avec plusieurs
+    // tentatives (validateSession). Seuls l'absence de fichier ou des creds
+    // lisibles mais non enregistrés justifient l'archivage.
+    const credsPath = path.join(sessionDir, 'creds.json');
+    const credsCassee = (() => {
+      try {
+        if (!fs.existsSync(credsPath)) return false;
+        const raw = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        return !(raw && typeof raw === 'object');
+      } catch {
+        return true; // présent mais illisible : on garde
+      }
+    })();
+
+    if (credsCassee) {
+      console.log('[web] creds.json illisible pour', number, '- session conservée, relecture au démarrage');
+    }
+
+    if (fs.existsSync(sessionDir) && !isLinked(number) && !credsCassee) {
       // Archivage plutôt que suppression : une session « non liée » peut être
       // une session valide dont creds.json n'a pas encore été réécrit.
       try {
@@ -522,13 +543,24 @@ server.listen(PORT, HOST, () => {
   // repartait sans savoir quels comptes reconnecter. Les sessions restaient sur
   // le volume, mais personne ne les ouvrait — le bot semblait s'être
   // « déconnecté tout seul » et il fallait re-jumeler à la main.
+  //
+  // On restaure dès qu'un creds.json existe, même s'il est illisible à cet
+  // instant : le démarrage du bot le relit plusieurs fois (validateSession).
+  // Avant, un fichier momentanément incomplet suffisait à ne pas relancer le
+  // bot du tout, et il restait muet jusqu'à un re-jumelage.
+  const hasSessionFiles = (number) => {
+    try {
+      return fs.existsSync(path.join(paths.authDirFor(number), 'creds.json'));
+    } catch {
+      return false;
+    }
+  };
+
   const saved = botsStore.listActive()
     .map((bot) => bot.number)
-    // Un numéro sans session valide ne peut pas se reconnecter seul : ouvrir un
-    // socket ne ferait qu'attendre un code que personne ne demande.
     .filter((number) => {
-      const ok = isLinked(number);
-      if (!ok) console.log('[web] session absente ou expirée pour', number, '- re-jumelage requis');
+      const ok = isLinked(number) || hasSessionFiles(number);
+      if (!ok) console.log('[web] session absente pour', number, '- re-jumelage requis');
       return ok;
     });
   if (saved.length) {
