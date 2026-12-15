@@ -317,10 +317,15 @@ function forceCleanupSession(nexusDevNumber, reason = "unknown") {
         // Remove from tracker
         if (rentbotTracker.has(nexusDevNumber)) {
             const tracker = rentbotTracker.get(nexusDevNumber);
-            if (tracker.connection) {
+            const ancienne = tracker.connection;
+            // Plus aucune écriture de clés ne doit partir vers le dossier
+            // qu'on vient d'archiver.
+            tracker.stopped = true;
+            tracker.connection = null;
+            if (ancienne) {
                 try {
-                    tracker.connection.end();
-                    tracker.connection.ws?.close();
+                    ancienne.end();
+                    ancienne.ws?.close();
                 } catch (e) {
                     // Ignore
                 }
@@ -413,8 +418,23 @@ async function startpairing(nexusDevNumber) {
     // Persisté sur le volume : sans ça, un redémarrage oubliait tous les numéros.
     botsStore.add(nexusDevNumber);
     const tracker = rentbotTracker.get(nexusDevNumber);
+
+    // Un même numéro ne doit JAMAIS avoir deux sockets ouvertes sur le même
+    // dossier de session : la plus ancienne continuerait d'écrire ses clés
+    // pendant que le dossier est archivé ou remplacé (ENOENT sur creds.json,
+    // qui faisait planter tout le serveur). Si une connexion vit encore ici,
+    // on l'arrête avant d'ouvrir la nouvelle.
+    if (tracker.connection) {
+        const ancienne = tracker.connection;
+        tracker.stopped = true;
+        tracker.connection = null;
+        try { ancienne.end?.(new Error('session remplacée')); } catch (_) {}
+        try { ancienne.ws?.close?.(); } catch (_) {}
+        await sleep(250);
+    }
     tracker.retryCount++;
     tracker.disconnected = false;
+    tracker.stopped = false;
     tracker.lastActivity = Date.now();
 
     const { version, isLatest } = await baileysVersion();
@@ -1021,9 +1041,28 @@ async function startpairing(nexusDevNumber) {
 
     // Credentials mis a jour : on garde un instantane base64 a recopier dans
     // la variable SESSION sur Render (throttle 5 s pour eviter les ecritures).
+    // `creds.update` est un écouteur async : la librairie l'appelle sans
+    // attendre sa promesse. Si `saveCreds()` échoue (dossier de session
+    // archivé ou remplacé pendant que cette socket vit encore), le rejet
+    // remontait jusqu'à Node, qui arrêtait TOUT le serveur — d'où le statut
+    // « Crashed » sur Railway et un redeploy obligatoire.
+    //
+    // Ici : on n'écrit que si cette socket est toujours la connexion active
+    // du numéro et que son dossier existe ; toute erreur est journalisée,
+    // jamais propagée.
     nexus.ev.on('creds.update', async () => {
-        await saveCreds();
-        if (sessionStore.isLinked(sessionPath)) sessionStore.snapshot(sessionPath);
+        try {
+            const courant = rentbotTracker.get(nexusDevNumber);
+            if (!courant || courant.stopped || courant.connection !== nexus) return;
+            if (!fs.existsSync(sessionPath)) {
+                console.log(chalk.yellow(`⚠️ Session de ${nexusDevNumber} absente (archivée) — écriture des clés ignorée`));
+                return;
+            }
+            await saveCreds();
+            if (sessionStore.isLinked(sessionPath)) sessionStore.snapshot(sessionPath);
+        } catch (e) {
+            console.log(chalk.yellow(`⚠️ creds.update ignoré pour ${nexusDevNumber} : ${e?.message || e}`));
+        }
     });
 
     // Health check : ping de présence + relance si websocket mort

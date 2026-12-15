@@ -61,6 +61,22 @@ const pairLib = require(path.join(ROOT, 'pair.js'));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Filet de sécurité du processus.
+//
+// Node 20 arrête le processus dès qu'une promesse rejetée n'est pas
+// rattrapée (ou qu'une exception sort d'un callback). Le serveur héberge
+// PLUSIEURS bots : une écriture de clés qui échoue dans un coin (dossier de
+// session archivé entre-temps, socket remplacée…) suffisait à tout faire
+// tomber, avec le statut « Crashed » sur Railway et un redeploy manuel.
+// On journalise l'erreur et on garde le service en vie.
+process.on('unhandledRejection', (reason) => {
+  const detail = reason && reason.stack ? reason.stack : reason;
+  console.log('[web] rejet non géré (serveur maintenu) :', detail);
+});
+process.on('uncaughtException', (err) => {
+  console.log('[web] exception non rattrapée (serveur maintenu) :', err && err.stack ? err.stack : err);
+});
+
 /**
  * Secret de pairing. S'il est defini, il faut le fournir pour lire un code ou
  * en demander un : sans lui, n'importe qui pouvait lire le code de la session.
@@ -184,6 +200,14 @@ async function startBot(number) {
     if (fs.existsSync(sessionDir) && !isLinked(number) && !credsCassee) {
       // Archivage plutôt que suppression : une session « non liée » peut être
       // une session valide dont creds.json n'a pas encore été réécrit.
+      // Mais on n'archive JAMAIS sous les pieds d'une socket encore vivante :
+      // elle continuerait d'écrire vers l'ancien chemin (ENOENT).
+      if (pairLib.isBotRunning?.(number)) {
+        pairLib.stopBot?.(number);
+        entry.sock = null;
+        entry.ready = false;
+        await sleep(300);
+      }
       try {
         fs.mkdirSync(paths.DEAD_DIR, { recursive: true });
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -436,14 +460,14 @@ const server = http.createServer(async (req, res) => {
       // Relance du MÊME numéro : on ferme seulement SON socket. Les autres
       // bots continuent de tourner (avant, un seul bot était possible).
       const entry = bots.get(number);
-      if (entry?.sock) {
-        // Baileys expose end()/logout() sur le retour de makeWASocket ; on tente
-        // les deux, puis on laisse 500 ms au socket pour se fermer.
-        try { await (entry.sock?.end?.(new Error('nouvelle demande de pairing')) ?? null); } catch { /* ignore */ }
-        try { entry.sock?.ws?.close?.(); } catch { /* ignore */ }
-        entry.sock = null;
-        entry.ready = false;
-        await sleep(500);
+      if (entry?.sock || pairLib.isBotRunning?.(number)) {
+        // Relance : on passe par stopBot pour marquer la socket comme
+        // arrêtée, l'end et la retirer du tracker. Sans ça, l'ancienne
+        // socket continuait d'écrire ses clés pendant que startBot archive
+        // le dossier de session (ENOENT → crash du serveur).
+        pairLib.stopBot?.(number);
+        if (entry) { entry.sock = null; entry.ready = false; }
+        await sleep(400);
       }
 
       requestedNumber = number;

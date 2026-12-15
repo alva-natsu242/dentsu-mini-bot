@@ -2714,9 +2714,16 @@ case 'pair': {
 
   // `startpairing` veut des chiffres : il s'en sert pour nommer le dossier de
   // session et pour enregistrer le bot dans la liste persistée.
-  const startpairing = require('./pair.js');
+  const pairLib = require('./pair.js');
+  // Ce numéro tourne peut-être déjà dans ce processus : on ferme d'abord son
+  // ancienne socket pour ne pas ouvrir deux connexions sur la même session
+  // (ce qui produisait des 440 et des écritures de clés concurrentes).
+  if (pairLib.isBotRunning?.(numero)) {
+    pairLib.stopBot?.(numero);
+    await sleep(300);
+  }
   try {
-    await startpairing(numero);
+    await pairLib(numero);
   } catch (e) {
     return reply(`❌ pair : ${e.message}`);
   }
