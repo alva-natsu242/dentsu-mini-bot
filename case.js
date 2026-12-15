@@ -42,6 +42,7 @@ const yts = require('yt-search');
 const ytdl = require('@vreden/youtube_scraper');
 const { smsg, tanggal, getTime, isUrl, sleep, clockString, runtime, fetchJson, getBuffer, jsonformat, format, parseMention, getRandom, getGroupAdmins, generateProfilePicture } = require('./allfunc/storage')
 const { imageToWebp, videoToWebp, writeExifImg, writeExifVid, addExif } = require('./allfunc/exif.js')
+const { adminIdentities, hasAnyIdentity, pnDigits } = require('./lib/groupadmin')
 const richpic = fs.readFileSync(`./media/image1.jpg`)
 const numberEmojis = ["1️⃣","2️⃣","3️⃣","4️⃣","5️⃣","6️⃣","7️⃣","8️⃣","9️⃣"];
 // At the very top of your index.js or main bot file
@@ -138,9 +139,20 @@ const args = body.slice(usedPrefix.length).trim().split(/ +/); // everything aft
 const command = args.shift().toLowerCase(); // first word is the command
 const text = args.join(" ")
 const botNumber = await rich.decodeJid(rich.user.id)
-const isCreator = [botNumber, ...owner].map(v => v.replace(/[^0-9]/g, '') + '@s.whatsapp.net').includes(m.sender)
-const isOwner = [botNumber, ...owner].map(v => v.replace(/[^0-9]/g, '') + '@s.whatsapp.net').includes(m.sender);
-const isPremium = [botNumber, ...Premium].map(v => v.replace(/[^0-9]/g, '') + '@s.whatsapp.net').includes(m.sender)
+// Identités de l'expéditeur et du bot : un même compte arrive tantôt en
+// numéro (@s.whatsapp.net), tantôt en LID (@lid) selon le groupe et le
+// chemin du message. On garde toutes ses formes pour les comparaisons.
+const senderIds = [
+  m.sender,
+  m.key?.participant,
+  m.key?.participantAlt,
+  m.key?.participantPn,
+  m.key?.participantLid,
+  m.key?.remoteJid,
+  m.key?.remoteJidAlt,
+  m.participant,
+].filter(Boolean)
+const botIds = [botNumber, rich.user?.id, rich.user?.lid, rich.user?.jid].filter(Boolean)
 
 // DROITS D'ACCÈS — une seule règle pour tout le bot.
 //
@@ -152,10 +164,14 @@ const isPremium = [botNumber, ...Premium].map(v => v.replace(/[^0-9]/g, '') + '@
 // qui fait tourner le bot pouvait donc être traité comme un inconnu.
 // `sender` n'est défini que plus bas dans le fichier : on recalcule ici le
 // JID de l'expéditeur pour ne pas dépendre de l'ordre des déclarations.
-const senderDigits = String(m.isGroup ? (m.key?.participant || m.participant) : m.key?.remoteJid || '').replace(/[^0-9]/g, '')
+const senderDigits = pnDigits(senderIds) || String(m.isGroup ? (m.key?.participant || m.participant) : m.key?.remoteJid || '').replace(/[^0-9]/g, '')
 const meNumber = String(botNumber).replace(/[^0-9]/g, '')
+const ownerNumbers = [botNumber, ...owner].map(v => String(v).replace(/[^0-9]/g, ''))
+const isCreator = ownerNumbers.includes(senderDigits)
+const isOwner = ownerNumbers.includes(senderDigits)
+const isPremium = [botNumber, ...Premium].map(v => String(v).replace(/[^0-9]/g, '')).includes(senderDigits)
 const isBotNumber = meNumber === senderDigits
-const allowedList = [...new Set([meNumber, ...owner.map(v => String(v).replace(/[^0-9]/g, '')), ...Premium.map(v => String(v).replace(/[^0-9]/g, ''))])]
+const allowedList = [...new Set([meNumber, ...ownerNumbers, ...Premium.map(v => String(v).replace(/[^0-9]/g, ''))])]
 const isAllowedUser = allowedList.includes(senderDigits)
 const canUseBot = isBotNumber || isCreator || isOwner || isPremium
 
@@ -207,9 +223,13 @@ for (const methode of ['groupParticipantsUpdate', 'groupSettingUpdate', 'groupUp
 const wantsGroupMeta = m.isGroup && (isCmd || getSetting(m.chat, 'antilink', false))
 const groupMetadata = wantsGroupMeta ? await groupMetaFor(from).catch(() => null) : null
 const participants = groupMetadata ? groupMetadata.participants : []
-const groupAdmins = groupMetadata ? await getGroupAdmins(participants) : []
-const isBotAdmins = m.isGroup && groupAdmins.includes(botNumber)
-const isAdmins = m.isGroup && groupAdmins.includes(m.sender)
+// Admins reconnus par toutes leurs identités (numéro ET LID), voir
+// lib/groupadmin.js : en groupe adressé en LID, m.sender arrive en numéro
+// alors que la fiche donne des LID pour `id` — d'où l'ancien refus
+// « You must be a group admin » adressé à de vrais admins.
+const adminIds = adminIdentities(participants)
+const isBotAdmins = m.isGroup && hasAnyIdentity(botIds, adminIds)
+const isAdmins = m.isGroup && hasAnyIdentity(senderIds, adminIds)
 const groupName = groupMetadata ? groupMetadata.subject : "";
 const pushname = m.pushName || "No Name"
 const time = moment(Date.now()).tz('Asia/Jakarta').locale('id').format('HH:mm:ss z')
