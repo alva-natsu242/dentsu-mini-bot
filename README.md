@@ -83,9 +83,10 @@ retour au menu compris. Les autres menus gardent leur carte.
 
 ### Librairie : baileys-2026
 
-Le bot tourne sur `baileys-2026` (https://github.com/alva-natsu242/baileys-2026,
-installé depuis GitHub) : `lib/baileys.js` le charge en premier et retombe sur
-`@mdsockets/baileys` s'il manque. `fetchLatestBaileysVersion` lit la version
+Le bot tourne sur un seul paquet Baileys : `baileys-2026` (npm, `"^1.2.0"`).
+`lib/baileys.js` le charge via `require("baileys-2026")` ; `@mdsockets/baileys`
+et `@whiskeysockets/baileys` ont été retirés de `package.json` et du code.
+`fetchLatestBaileysVersion` lit la version
 embarquée dans le paquet au lieu d'appeler `raw.githubusercontent.com`.
 
 ### Bouton de copie

@@ -1847,8 +1847,8 @@ break;
 //          qu'un ☑️ dans la conversation.
 //
 // Le téléchargement passe par `lib/viewonce.js`, qui relit le message
-// d'origine dans le store (seul à porter la clé média complète) et essaie
-// ensuite `@whiskeysockets/baileys` en secours. C'est ce qui corrige
+// d'origine dans le store (seul à porter la clé média complète) avant de
+// retomber sur le contenu cité. C'est ce qui corrige
 // « Cannot derive from empty media key ».
 case 'vv':
 case 'vv2': {
