@@ -145,8 +145,17 @@ function readPairingFile(since = 0) {
   try {
     const raw = JSON.parse(fs.readFileSync(PAIRING_FILE, 'utf8'));
     const at = Date.parse(raw?.timestamp || '') || 0;
-    if (!raw?.code || at < since) return null;
-    return { code: raw.code, number: raw.number, at };
+    if (!raw || at < since) return null;
+    // `error` et `state` sont écrits par pair.js quand le code n'a pas pu
+    // être généré : sans ça, la page restait sur « No code after 45s » avec
+    // `error: null` et l'utilisateur ne voyait jamais la vraie cause.
+    return {
+      code: raw.code || null,
+      error: raw.error || null,
+      state: raw.state || null,
+      number: raw.number,
+      at,
+    };
   } catch {
     return null;
   }
@@ -502,12 +511,14 @@ const server = http.createServer(async (req, res) => {
         sessionAvailable = fs.existsSync(paths.SESSION_SNAPSHOT);
       } catch { /* ignore */ }
 
+      const paired = readPairingFile(state.requestedAt || 0);
       json(res, 200, {
-        code: state.code || readPairingFile(state.requestedAt || 0)?.code || null,
+        code: state.code || paired?.code || null,
         sessionAvailable,
         connected: isLinked(number),
         botReady: state.botReady,
-        error: state.error,
+        error: state.error || paired?.error || null,
+        pairingState: paired?.state || null,
         number: state.number,
       });
       return;

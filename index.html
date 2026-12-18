@@ -787,6 +787,8 @@ textarea:focus { border-color: rgba(242, 193, 78, .6); box-shadow: 0 0 0 3px rgb
       }
       if (d.error) {
         setStatus('❌ ' + d.error, 'err');
+        btn.disabled = false;
+        retryBtn.disabled = false;
         stopPolling();
         return;
       }
