@@ -83,7 +83,7 @@ retour au menu compris. Les autres menus gardent leur carte.
 
 ### Librairie : baileys-2026
 
-Le bot tourne sur un seul paquet Baileys : `baileys-2026` (npm, `"^1.2.0"`).
+Le bot tourne sur un seul paquet Baileys : `baileys-2026` (npm, `"^1.3.0"`).
 `lib/baileys.js` le charge via `require("baileys-2026")` ; `@mdsockets/baileys`
 et `@whiskeysockets/baileys` ont été retirés de `package.json` et du code.
 `fetchLatestBaileysVersion` lit la version
